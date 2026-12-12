@@ -83,7 +83,7 @@ fail2ban's own log (`/var/log/fail2ban.log`) shows what it found, banned and unb
 | `python3 fwscope-pull.py aws --bucket B --account A --region R` | AWS VPC Flow Logs for the last days, through the `aws` tool |
 | `python3 fwscope-pull.py azure --storage-account NAME` | Azure VNet (or `--container insights-logs-networksecuritygroupflowevent` for NSG) flow logs, through the `az` tool |
 
-Every command takes `--days N` and `-o FOLDER`, and prints what it collected and anything it couldn't read. Files are named `<host>-<log>` (for example `web1-modsec_audit.log`), and fwscope shows `web1` as the host. When it's done, drop the folder on fwscope.
+Every command takes `--days N` and `-o FOLDER`, and prints what it collected and anything it couldn't read. The exit code is 0 when everything arrived, 2 when some files did but something is missing or incomplete, and 1 when nothing was collected. Files are named `<host>-<log>` (for example `web1-modsec_audit.log`), and fwscope shows `web1` as the host. When it's done, drop the folder on fwscope.
 
 ### The helper page
 
@@ -100,7 +100,7 @@ It opens a page in your browser with a tab for each source. Fill in the host (or
   <img src="assets/pull-gui-done.webp" alt="After a pull: six files ready, the output listing each file fetched with its size and the folder they went to, and the Open in fwscope button" width="49%">
 </p>
 
-- It listens on this computer only (`127.0.0.1`, port 8765 by default; `--port` to change it). The address it opens carries a random key that becomes a cookie, every request needs it, and requests for any other host name are refused, so no website you visit can drive it.
+- It listens on this computer only (`127.0.0.1`, port 8765 by default; `--port` to change it). The address it opens carries a random key that becomes a cookie, every request needs it, starting a pull needs a second key that only that tab holds, and requests for any other host name are refused, so no website you visit can drive it.
 - Each pull runs the same command line as above, with the form's values checked field by field. Passwords and tokens go to that one run through its environment, and aren't saved (the other fields are remembered in the browser for next time).
 - It can't answer prompts, so SSH needs key login and the host must be known already: connect once with `ssh` in a terminal first. Pick a specific key in the **SSH key file** field (on the command line: `-i ~/.ssh/my_key`); only that key is tried. A key with a passphrase needs to be loaded into `ssh-agent` first. To read root-only logs on this computer, start the helper with `sudo` (Linux) or from an administrator prompt (Windows).
 - **Open in fwscope** needs fwscope's `index.html` next to the `scripts` folder (as in a clone of this repository), or `--fwscope PATH`. Without it, drop the folder on fwscope as usual. Because the port stays the same, fwscope's saved GeoIP databases and settings carry over between runs.
@@ -411,7 +411,7 @@ Every script starts with the date and the number of entries, and has its undo sc
 
 ## Since your last visit
 
-Each time you load real logs, the page leaves a small fingerprint in this browser: hashed source addresses (not the addresses themselves), the destination ports that were blocked, attack types, rules, countries, and the newest event time. Next time, the **Since your last visit** card lists what's new compared with every earlier visit:
+Each time you load real logs, the page leaves a small fingerprint in this browser: short hashes of the source addresses (not the addresses themselves; the hash keeps them from a casual look, but someone with access to this browser's storage could work out which addresses fit), the destination ports that were blocked, attack types, rules, countries, and the newest event time. Next time, the **Since your last visit** card lists what's new compared with every earlier visit:
 
 - events newer than what you saw last time, with a button to show just those
 - new sources, newly targeted ports, new attack types, new rules and new countries, busiest first; click one to filter, shift-click to exclude

@@ -2,6 +2,37 @@
 
 What changed in each release of fwscope. The newest is at the top. Version numbers follow [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+### Security
+Logs are written by whoever is knocking, so a review went through the page looking for ways a crafted request could mislead it. It found no way to run script in the page. These are fixed:
+
+- **Block scripts could carry text that wasn't an address.** A WAF behind a proxy on your own network trusts `X-Forwarded-For`, and the check on that header took any text containing `::` for an IPv6 address. A request sending such a header could have become a ticked block suggestion and put its text, unquoted, into the generated script. Addresses are now checked strictly when they are read, and again where every script is written: only addresses and CIDR ranges get in.
+- **ModSecurity logs:** a request body can no longer start a record of its own in the native audit log, and in Apache and nginx error logs the client is the one the server wrote, not one quoted from the request.
+- **Drafted exclusions** leave out a path that holds a quote, backslash or space, which could have closed the rule's quotes.
+- **CSV export:** a cell that starts like a formula (`=`, `+`, `-`, `@`) gets a leading apostrophe.
+- **Content-Security-Policy:** the page, and the reports it saves, now carry one. The page can reach itself and the two DNS services Hostnames uses, and nothing else.
+- **Hostnames with Google:** lookups no longer pass your network's address range on to the name servers being asked.
+
+### Fixed
+- One line that trips a parser is skipped; it no longer ends the load (an address with too many groups in a header did).
+- More than 256 different HTTP methods, protocols or action labels no longer show up under each other's names.
+- `dmesg -T` lines: the timestamp is no longer part of the action. A line another program wrote (`sshd[123]: …`) is not read as a packet log, whatever it quotes.
+- IPv4 addresses written as IPv6 (`::ffff:203.0.113.5`) are the IPv4 address: same source, right private / Cloudflare checks, no odd `/64` suggestion.
+- Timestamps with a date but no timezone (`2026-11-07 10:00:00`, OPNsense's Live View JSON) follow **Logs without a timezone are in**.
+- Filters with many `*` can't stall the page, and `attack:` stays exact with more than 32 attack types loaded.
+
+fwscope-pull 1.1.0, from a review of the script:
+
+- **Cloudflare:** a single second with 10,000 events or more no longer hides the rest of that day. The first 10,000 of that second are kept, a note says so, and the pull carries on from the next second. Dropped connections and timeouts are retried instead of ending the pull, and a pull that does stop early says the file is incomplete.
+- **Failed transfers are reported.** A log whose transfer was cut short, or a day `aws` / `az` couldn't fetch, now gets a note, and the script exits with code 2 (some files, but not everything). The helper page says so too, instead of "files ready".
+- **Linux servers:** `syslog` is only pulled when neither `ufw.log` nor `kern.log` is there. It used to come along when just one was missing, which doubled the kernel lines.
+- **Windows:** the `azure` and `aws` commands start (the tools are `.cmd` files there, which a bare name didn't run).
+- **OPNsense / pfSense / OpenWrt:** remote commands run through `sh`, so they work whatever root's login shell is. A failed SSH connection is reported once and the pull stops there.
+- **File names:** two logs with the same name in different folders (`modsec_audit.log` under apache2 and nginx) no longer overwrite each other, and names a remote machine reports are made safe for any file system.
+- **Helper page:** starting or stopping a pull now needs a second key that only the page's own tab holds, because browsers send cookies to every port on the computer. The cookie is named per port, so two helpers don't sign each other out. Malformed requests get an error instead of a dropped connection.
+- `--window 0` is refused (it never finished), and the Python 3.12+ `utcnow` warning is gone.
+
 ## 1.5.0 (2026-11-08)
 
 ### Changed

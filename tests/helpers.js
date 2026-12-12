@@ -43,5 +43,7 @@ export function openPage({ url = 'http://localhost/?tz=UTC' } = {}) {
       }))`));
     },
     close() { w.close(); },
+    // let the page finish starting up before closing it (for tests that only call its functions)
+    async done() { await new Promise(r => setTimeout(r, 30)); w.close(); },
   };
 }
