@@ -42,7 +42,7 @@ import urllib.parse
 import urllib.request
 import webbrowser
 
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 CREDIT = f'fwscope-pull {VERSION} by magikh0e - https://github.com/magikh0e/fwscope - GPL-3.0-or-later'
 DAY = 86400
 
@@ -69,7 +69,7 @@ def out_dir(args, label):
 class Report:
     """What was collected and what was skipped, printed at the end."""
     def __init__(self):
-        self.files, self.notes = [], []
+        self.files, self.notes, self.failed = [], [], False
 
     def add(self, path):
         if os.path.exists(path) and os.path.getsize(path) > 0:
@@ -80,6 +80,11 @@ class Report:
     def note(self, text):
         self.notes.append(text)
 
+    def fail(self, text):
+        """Something went wrong: say so, and let the exit code show it (2 = some files, but not everything)."""
+        self.failed = True
+        self.notes.append(text)
+
     def show(self, folder):
         total = sum(os.path.getsize(f) for f in self.files)
         for f in self.files:
@@ -88,10 +93,12 @@ class Report:
             print(f'  note: {n}')
         if self.files:
             print(f'\n{len(self.files)} file(s), {total / 1e6:.1f} MB in {os.path.abspath(folder)}')
+            if self.failed:
+                print('Some of it is missing or incomplete: see the notes above.')
             print('Open fwscope and drop that folder on it (or use Open logs > Open a folder).')
         else:
             print('\nNothing collected.')
-        return 0 if self.files else 1
+        return (2 if self.failed else 0) if self.files else 1
 
 
 def ssh_cmd(args, target, remote, tty=False):
@@ -131,6 +138,38 @@ def run_ssh(args, target, remote, dest, password=None):
     return p.returncode
 
 
+def fetch(rep, args, target, remote, dest, password=None, must=True):
+    """Run a remote command into dest and record the file. When the command had to work (must) and didn't,
+    the report says so: a transfer cut short would otherwise look like a complete log."""
+    rc = run_ssh(args, target, remote, dest, password)
+    had = os.path.exists(dest) and os.path.getsize(dest) > 0
+    rep.add(dest)
+    if rc and must:
+        name = os.path.basename(dest)
+        rep.fail(f'{name} may be incomplete: the transfer ended with an error.' if had else f'could not read {name}.')
+    return rc
+
+
+def sh(script):
+    """Run a script with sh whatever the login shell is (root on OPNsense / pfSense gets csh, which reads 2>/dev/null differently)."""
+    return 'sh -c ' + shlex.quote(script)
+
+
+def local_name(host, path, used):
+    """<host>-<file name> for a log at path, safe on any file system. When two logs share a file name
+    (modsec_audit.log under both apache2 and nginx), the folder is added so one doesn't overwrite the other."""
+    parts = [x for x in re.split(r'[\\/]', path) if x]
+    base = safe(parts[-1]) if parts else 'log'
+    name = f'{host}-{base}'
+    if name in used and len(parts) > 1:
+        name = f'{host}-{safe(parts[-2])}-{base}'
+    n = 2
+    while name in used:
+        name, n = f'{host}-{n}-{base}', n + 1
+    used.add(name)
+    return name
+
+
 def sudo_password(args):
     """Asked once per run when --sudo is given. It is sent to sudo on stdin, never on a command line."""
     if not getattr(args, 'sudo', False):
@@ -141,7 +180,7 @@ def sudo_password(args):
 
 def wrap(args, script):
     """A remote shell script, run through sudo when asked."""
-    inner = 'sh -c ' + shlex.quote(script)
+    inner = sh(script)
     return "sudo -S -p '' " + inner if getattr(args, 'sudo', False) else inner
 
 
@@ -190,9 +229,9 @@ def cmd_local(args):
         rep.note('macOS pf logs are binary (pflog) captures, which fwscope does not read. Use the ssh command for your servers instead.')
         return rep.show(folder)
     files, errors = find_linux_logs(args.days)
-    denied = 0
+    denied, used = 0, set()
     for f in files:
-        dest = os.path.join(folder, f'{host}-{os.path.basename(f)}')
+        dest = os.path.join(folder, local_name(host, f, used))
         try:
             shutil.copy2(f, dest); rep.add(dest)
         except PermissionError:
@@ -259,7 +298,7 @@ def remote_find_script(days):
     errs = ' '.join(LINUX_ERROR_LOGS)
     return (
         f'for f in {pats}; do [ -f "$f" ] && find "$f" -mtime -{days} -print; done; '
-        f'if ! ls /var/log/ufw.log /var/log/kern.log >/dev/null 2>&1; then for f in /var/log/syslog*; do [ -f "$f" ] && find "$f" -mtime -{days} -print; done; fi; '
+        f'if [ ! -e /var/log/ufw.log ] && [ ! -e /var/log/kern.log ]; then for f in /var/log/syslog*; do [ -f "$f" ] && find "$f" -mtime -{days} -print; done; fi; '
         f'for f in {errs}; do [ -f "$f" ] && find "$f" -mtime -{days} -print | sed "s/^/ERR /"; done'
     )
 
@@ -269,25 +308,27 @@ def cmd_ssh(args):
     folder, rep = out_dir(args, host), Report()
     listing = os.path.join(folder, '.list')
     pw = sudo_password(args)
-    run_ssh(args, args.target, wrap(args, remote_find_script(args.days)), listing, pw)
+    rc = run_ssh(args, args.target, wrap(args, remote_find_script(args.days)), listing, pw)
     with open(listing, encoding='utf-8', errors='replace') as fh:
         lines = [l.strip() for l in fh if l.strip()]
     os.remove(listing)
+    if rc == 255:  # ssh's own exit code: it never got as far as running the command
+        rep.fail(f'could not connect to {host} over SSH.')
+        return rep.show(folder)
     files = [l for l in lines if not l.startswith('ERR ')]
     errors = [l[4:] for l in lines if l.startswith('ERR ')]
+    used = set()
     for f in files:
-        dest = os.path.join(folder, f'{safe(host)}-{os.path.basename(f)}')
-        run_ssh(args, args.target, wrap(args, 'cat ' + shlex.quote(f)), dest, pw)
-        rep.add(dest)
+        dest = os.path.join(folder, local_name(safe(host), f, used))
+        fetch(rep, args, args.target, wrap(args, 'cat ' + shlex.quote(f)), dest, pw)
+    # the next two can end non-zero with nothing wrong (grep found no ModSecurity lines, no journalctl there)
     if errors:
         dest = os.path.join(folder, f'{safe(host)}-modsecurity-errors.log')
         quoted = ' '.join(shlex.quote(f) for f in errors)
-        run_ssh(args, args.target, wrap(args, f'for f in {quoted}; do case "$f" in *.gz) gzip -dc "$f";; *) cat "$f";; esac; done | grep -F "ModSecurity: "'), dest, pw)
-        rep.add(dest)
+        fetch(rep, args, args.target, wrap(args, f'for f in {quoted}; do case "$f" in *.gz) gzip -dc "$f";; *) cat "$f";; esac; done | grep -F "ModSecurity: "'), dest, pw, must=False)
     if not any(re.search(r'(ufw|kern|messages|syslog)', f) for f in files):
         dest = os.path.join(folder, f'{safe(host)}-kernel-journal.log')
-        run_ssh(args, args.target, wrap(args, f"command -v journalctl >/dev/null && journalctl -k -g 'SRC=' -o short-iso --since '-{args.days}d' --no-pager"), dest, pw)
-        rep.add(dest)
+        fetch(rep, args, args.target, wrap(args, f"command -v journalctl >/dev/null && journalctl -k -g 'SRC=' -o short-iso --since '-{args.days}d' --no-pager"), dest, pw, must=False)
     if not lines:
         rep.note('no log files found, or no permission to list them: try --sudo, or connect as root.')
     return rep.show(folder)
@@ -303,19 +344,21 @@ def cmd_opnsense(args):
     find = f"find /var/log/filter /var/log -maxdepth 1 -name 'filter*' -type f -mtime -{args.days} 2>/dev/null; "
     if args.suricata:
         find += f"find /var/log/suricata -maxdepth 1 -name 'eve.json*' -type f -mtime -{args.days} 2>/dev/null; "
-    run_ssh(args, args.target, find + 'true', listing)
+    rc = run_ssh(args, args.target, sh(find + 'true'), listing)
     with open(listing, encoding='utf-8', errors='replace') as fh:
         files = sorted({l.strip() for l in fh if l.strip()})
     os.remove(listing)
+    if rc == 255:
+        rep.fail(f'could not connect to {host} over SSH.')
+        return rep.show(folder)
+    used = set()
     for f in files:
-        base = os.path.basename(f)
-        if base.endswith('.bz2'):
-            dest = os.path.join(folder, f'{safe(host)}-{base[:-4]}')
-            run_ssh(args, args.target, 'bzip2 -dc ' + shlex.quote(f), dest)
+        if f.endswith('.bz2'):
+            dest = os.path.join(folder, local_name(safe(host), f[:-4], used))
+            fetch(rep, args, args.target, sh('bzip2 -dc ' + shlex.quote(f)), dest)
         else:
-            dest = os.path.join(folder, f'{safe(host)}-{base}')
-            run_ssh(args, args.target, 'cat ' + shlex.quote(f), dest)
-        rep.add(dest)
+            dest = os.path.join(folder, local_name(safe(host), f, used))
+            fetch(rep, args, args.target, sh('cat ' + shlex.quote(f)), dest)
     if not files:
         rep.note('no filter logs in the last days: check that rules have their Log box ticked, and that SSH login works.')
     return rep.show(folder)
@@ -327,23 +370,24 @@ def cmd_openwrt(args):
     host = host_of(args.target)
     folder, rep = out_dir(args, host), Report()
     name_file = os.path.join(folder, '.name')
-    run_ssh(args, args.target, 'uci -q get system.@system[0].hostname || cat /proc/sys/kernel/hostname', name_file)
+    rc = run_ssh(args, args.target, sh('uci -q get system.@system[0].hostname || cat /proc/sys/kernel/hostname'), name_file)
     with open(name_file, encoding='utf-8', errors='replace') as fh:
         name = safe(fh.read().strip() or host)
     os.remove(name_file)
+    if rc == 255:
+        rep.fail(f'could not connect to {host} over SSH.')
+        return rep.show(folder)
     # OpenWrt's dropbear has no sftp, so everything is streamed over plain ssh rather than scp
     dest = os.path.join(folder, f'{name}.log')
-    run_ssh(args, args.target, 'logread', dest)
-    rep.add(dest)
+    fetch(rep, args, args.target, 'logread', dest)
     logfile = os.path.join(folder, '.logfile')
-    run_ssh(args, args.target, 'uci -q get system.@system[0].log_file', logfile)
+    run_ssh(args, args.target, sh('uci -q get system.@system[0].log_file'), logfile)
     with open(logfile, encoding='utf-8', errors='replace') as fh:
         lf = fh.read().strip()
     os.remove(logfile)
     if lf:
-        dest2 = os.path.join(folder, f'{name}-{os.path.basename(lf)}')
-        run_ssh(args, args.target, 'cat ' + shlex.quote(lf), dest2)
-        rep.add(dest2)
+        dest2 = os.path.join(folder, local_name(name, lf, {f'{name}.log'}))
+        fetch(rep, args, args.target, sh('cat ' + shlex.quote(lf)), dest2)
     rep.note('logread holds only a small buffer. For history, send the log to a syslog server and pull it from there.')
     return rep.show(folder)
 
@@ -362,6 +406,11 @@ def iso(t):
     return t.strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
+def utcnow():
+    """Now in UTC, as a naive datetime (datetime.utcnow() warns from Python 3.12 on)."""
+    return dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+
+
 def cf_post(token, variables, opener=urllib.request.urlopen, tries=5):
     body = json.dumps({'query': CF_QUERY, 'variables': variables}).encode()
     for n in range(tries):
@@ -374,6 +423,11 @@ def cf_post(token, variables, opener=urllib.request.urlopen, tries=5):
             if e.code in (429, 500, 502, 503, 504) and n < tries - 1:
                 time.sleep(2 ** n); continue
             raise SystemExit(f'Cloudflare API: HTTP {e.code}')
+        except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError) as e:
+            # a dropped connection, a timeout, or an answer that isn't JSON: worth another try before giving up
+            if n < tries - 1:
+                time.sleep(2 ** n); continue
+            raise SystemExit(f'Cloudflare API: {getattr(e, "reason", None) or e.__class__.__name__}')
         if res.get('errors'):
             raise SystemExit('Cloudflare API: ' + '; '.join(e.get('message', '?') for e in res['errors']))
         zones = ((res.get('data') or {}).get('viewer') or {}).get('zones') or []
@@ -383,9 +437,11 @@ def cf_post(token, variables, opener=urllib.request.urlopen, tries=5):
     return []
 
 
-def cf_pull(token, zone, since, until, write, window=dt.timedelta(hours=24), limit=10000, opener=urllib.request.urlopen):
+def cf_pull(token, zone, since, until, write, window=dt.timedelta(hours=24), limit=10000, opener=urllib.request.urlopen, warn=None):
     """All events from since to until. The API returns at most `limit` per request, so each window is walked forward
-    from the last event's time; events at that same second come back again and are skipped by ray ID."""
+    from the last event's time; events at that same second come back again and are skipped by ray ID.
+    One second holding `limit` events or more can't be paged through (the API filters by whole seconds):
+    the first `limit` are kept, warn() is told, and the walk goes on from the next second."""
     count, start = 0, since
     while start < until:
         end = min(start + window, until)
@@ -396,11 +452,20 @@ def cf_pull(token, zone, since, until, write, window=dt.timedelta(hours=24), lim
             for r in fresh:
                 write(r)
             count += len(fresh)
-            if len(rows) < limit or not fresh:
+            if len(rows) < limit:
                 break
-            last = rows[-1]['datetime']
-            seen = {(r.get('rayName'), r.get('ruleId'), r.get('datetime')) for r in rows if r.get('datetime') == last}
-            cur = dt.datetime.strptime(last[:19], '%Y-%m-%dT%H:%M:%S')
+            last = rows[-1]['datetime'][:19]
+            at = dt.datetime.strptime(last, '%Y-%m-%dT%H:%M:%S')
+            if rows[0]['datetime'][:19] == last:
+                # the whole page is one second: asking again from it would return the same rows
+                if warn:
+                    warn(f'{last}Z has {limit:,} events or more; only the first {limit:,} of that second can be fetched.')
+                cur, seen = at + dt.timedelta(seconds=1), set()
+                if cur >= end:
+                    break
+            else:
+                seen = {(r.get('rayName'), r.get('ruleId'), r.get('datetime')) for r in rows if r.get('datetime', '')[:19] == last}
+                cur = at
         start = end
     return count
 
@@ -409,15 +474,25 @@ def cmd_cloudflare(args):
     token = os.environ.get(args.token_env)
     if not token:
         raise SystemExit(f'set your API token in the {args.token_env} environment variable (it needs Analytics read access for the zone)')
-    since = dt.datetime.strptime(args.since, '%Y-%m-%d') if args.since else dt.datetime.utcnow() - dt.timedelta(days=args.days)
-    until = dt.datetime.strptime(args.until, '%Y-%m-%d') if args.until else dt.datetime.utcnow()
+    since = dt.datetime.strptime(args.since, '%Y-%m-%d') if args.since else utcnow() - dt.timedelta(days=args.days)
+    until = dt.datetime.strptime(args.until, '%Y-%m-%d') if args.until else utcnow()
     folder, rep = out_dir(args, 'cloudflare-' + args.zone[:8]), Report()
     dest = os.path.join(folder, f'cloudflare-{safe(args.name or args.zone[:8])}.json')
+    got, stopped = [0], None
+
+    def write(r):
+        fh.write(json.dumps(r, separators=(',', ':')) + '\n'); got[0] += 1
     with open(dest, 'w', encoding='utf-8') as fh:
-        n = cf_pull(token, args.zone, since, until, lambda r: fh.write(json.dumps(r, separators=(',', ':')) + '\n'),
-                    window=dt.timedelta(hours=args.window))
+        try:
+            cf_pull(token, args.zone, since, until, write, window=dt.timedelta(hours=args.window), warn=rep.fail)
+        except SystemExit as e:
+            stopped = str(e)
     rep.add(dest)
-    print(f'{n:,} events from {iso(since)} to {iso(until)}')
+    print(f'{got[0]:,} events from {iso(since)} to {iso(until)}')
+    if stopped:
+        # keep what arrived, but don't let a pull that died half-way pass for a whole one
+        print(f'  {stopped}', file=sys.stderr)
+        rep.fail(f'the pull stopped early ({stopped}): the file only holds the events up to that point.' if got[0] else stopped)
     rep.note('how far back the API goes depends on your Cloudflare plan.')
     return rep.show(folder)
 
@@ -425,38 +500,44 @@ def cmd_cloudflare(args):
 # ---------------------------------------------------------------------------------------------- AWS / Azure
 
 def days_back(days):
-    today = dt.datetime.utcnow().date()
+    today = utcnow().date()
     return [today - dt.timedelta(days=k) for k in range(days - 1, -1, -1)]
 
 
 def need(tool, hint):
-    if not shutil.which(tool):
+    """The tool's full path. Running that path matters on Windows, where aws and az are .cmd files."""
+    path = shutil.which(tool)
+    if not path:
         raise SystemExit(f'{tool} was not found. {hint}')
+    return path
 
 
 def cmd_aws(args):
-    need('aws', 'Install the AWS CLI and run "aws configure" (or aws sso login) first.')
+    aws = need('aws', 'Install the AWS CLI and run "aws configure" (or aws sso login) first.')
     folder, rep = out_dir(args, f'aws-{args.account}'), Report()
     prefix = (args.prefix.strip('/') + '/') if args.prefix else ''
     for d in days_back(args.days):
         src = f's3://{args.bucket}/{prefix}AWSLogs/{args.account}/vpcflowlogs/{args.region}/{d:%Y/%m/%d}/'
         dest = os.path.join(folder, f'{d:%Y-%m-%d}')
         print(f'  {src}')
-        subprocess.run(['aws', 's3', 'sync', src, dest, '--only-show-errors'])
+        if subprocess.run([aws, 's3', 'sync', src, dest, '--only-show-errors']).returncode:
+            rep.fail(f'aws reported an error for {d:%Y-%m-%d}: that day may be missing or incomplete.')
         for f in sorted(glob.glob(os.path.join(dest, '*'))):
             rep.add(f)
     return rep.show(folder)
 
 
 def cmd_azure(args):
-    need('az', 'Install the Azure CLI and run "az login" first.')
+    az = need('az', 'Install the Azure CLI and run "az login" first.')
     folder, rep = out_dir(args, f'azure-{args.storage_account}'), Report()
     for d in days_back(args.days):
         dest = os.path.join(folder, f'{d:%Y-%m-%d}')
         os.makedirs(dest, exist_ok=True)
         print(f'  {args.container} y={d:%Y}/m={d:%m}/d={d:%d}')
-        subprocess.run(['az', 'storage', 'blob', 'download-batch', '-d', dest, '-s', args.container, '--account-name', args.storage_account,
-                        '--pattern', f'*y={d:%Y}/m={d:%m}/d={d:%d}/*', '--auth-mode', 'login', '--only-show-errors', '-o', 'none'])
+        rc = subprocess.run([az, 'storage', 'blob', 'download-batch', '-d', dest, '-s', args.container, '--account-name', args.storage_account,
+                             '--pattern', f'*y={d:%Y}/m={d:%m}/d={d:%d}/*', '--auth-mode', 'login', '--only-show-errors', '-o', 'none']).returncode
+        if rc:
+            rep.fail(f'az reported an error for {d:%Y-%m-%d}: that day may be missing or incomplete.')
         for f in sorted(glob.glob(os.path.join(dest, '**', '*.json'), recursive=True)):
             rep.add(f)
     return rep.show(folder)
@@ -526,6 +607,10 @@ const SOURCES = {
   azure: { label: 'Azure', fields: [['storage_account', 'Storage account', 'text'], ['container', 'Container', 'select', ['insights-logs-flowlogflowevent', 'insights-logs-networksecuritygroupflowevent']]], days: 1, hint: 'Uses the az tool; run "az login" first. VNet flow logs, or the NSG container for NSG flow logs.' },
 };
 const $ = s => document.querySelector(s);
+// Starting a pull needs a second key, which arrives after the # in the address and is kept for this tab only.
+// A cookie alone isn't enough for that: browsers send cookies to every port on this computer.
+let KEY = ''; try { KEY = sessionStorage.getItem('fwpull-key') || ''; } catch {}
+if (location.hash.length > 1) { KEY = location.hash.slice(1); try { sessionStorage.setItem('fwpull-key', KEY); } catch {} history.replaceState(null, '', location.pathname); }
 let src = localStorage.getItem('fwpull-src') || 'ssh'; if (!SOURCES[src]) src = 'ssh';
 function draw() {
   $('#tabs').innerHTML = '';
@@ -554,7 +639,7 @@ function values() {
   return v;
 }
 async function api(path, body) {
-  const r = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
+  const r = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Fwpull-Key': KEY }, body: JSON.stringify(body) } : {});
   const j = await r.json().catch(() => ({ error: 'HTTP ' + r.status }));
   if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
   return j;
@@ -568,8 +653,8 @@ $('#go').onclick = async () => {
       const s = await api('/api/job/' + job);
       $('#log').textContent = s.log.join('\n'); $('#log').scrollTop = 1e9; $('#folder').textContent = s.folder;
       if (s.done) {
-        const ok = s.files.length > 0; $('#state').className = 'status ' + (ok ? 'ok' : 'bad');
-        $('#state').textContent = ok ? `${s.files.length} file(s) ready` : 'Nothing collected';
+        const ok = s.files.length > 0, clean = ok && s.code === 0; $('#state').className = 'status ' + (clean ? 'ok' : 'bad');
+        $('#state').textContent = clean ? `${s.files.length} file(s) ready` : ok ? `${s.files.length} file(s), but something is missing or incomplete: read the notes below` : 'Nothing collected';
         if (ok) { if (s.fwscope) { $('#open').hidden = false; $('#open').onclick = () => window.open('/fwscope/?pull=' + job, '_blank', 'noopener'); } else $('#nofw').hidden = false; }
         break;
       }
@@ -671,6 +756,11 @@ def find_fwscope(path=None):
 class GuiState:
     def __init__(self, token, base, fwscope, port):
         self.token, self.base, self.fwscope, self.port = token, base, fwscope, port
+        # Three secrets, so that one leaking doesn't give the rest away. token: in the address the terminal prints.
+        # cookie: lets this browser read the page and a pull's results. act: needed to start or stop anything; it
+        # goes to the page after the # and comes back in a header. Browsers send cookies to every port on
+        # 127.0.0.1, so another local server could be handed the cookie; it can't start a pull with it.
+        self.cookie, self.act, self.cname = secrets.token_urlsafe(24), secrets.token_urlsafe(24), f'fwpull{port}'
         self.jobs, self.lock, self.server = {}, threading.Lock(), None
 
     def start(self, source, fields):
@@ -737,15 +827,15 @@ def make_handler(state):
             if host not in (f'127.0.0.1:{state.port}', f'localhost:{state.port}'):
                 return False
             cookie = self.headers.get('Cookie') or ''
-            m = re.search(r'(?:^|;\s*)fwpull=([A-Za-z0-9_-]+)', cookie)
-            return bool(m) and hmac.compare_digest(m.group(1), state.token)
+            m = re.search(r'(?:^|;\s*)' + state.cname + r'=([A-Za-z0-9_-]+)', cookie)
+            return bool(m) and hmac.compare_digest(m.group(1).encode(), state.cookie.encode())
 
         def do_GET(self):
             u = urllib.parse.urlsplit(self.path)
             q = urllib.parse.parse_qs(u.query)
-            if u.path == '/' and q.get('key') and hmac.compare_digest(q['key'][0], state.token):
-                # first visit: swap the key in the address for a cookie, and drop it from the address bar
-                return self.send(303, '', 'text/plain', [('Set-Cookie', f'fwpull={state.token}; Path=/; HttpOnly; SameSite=Strict'), ('Location', '/')])
+            if u.path == '/' and q.get('key') and hmac.compare_digest(q['key'][0].encode(), state.token.encode()):
+                # first visit: swap the key in the address for a cookie, and hand the page its action key after the #
+                return self.send(303, '', 'text/plain', [('Set-Cookie', f'{state.cname}={state.cookie}; Path=/; HttpOnly; SameSite=Strict'), ('Location', f'/#{state.act}')])
             if not self.allowed():
                 return self.send(403, 'Open the address fwscope-pull printed in its terminal.', 'text/plain')
             if u.path == '/':
@@ -786,18 +876,27 @@ def make_handler(state):
                 return self.send(403, {'error': 'wrong origin'})
             if (self.headers.get('Content-Type') or '').split(';')[0].strip() != 'application/json':
                 return self.send(415, {'error': 'JSON only'})
-            n = int(self.headers.get('Content-Length') or 0)
+            if not hmac.compare_digest((self.headers.get('X-Fwpull-Key') or '').encode(), state.act.encode()):
+                return self.send(403, {'error': 'this tab has lost its key: open the address fwscope-pull printed in its terminal again'})
+            try:
+                n = int(self.headers.get('Content-Length') or 0)
+            except ValueError:
+                n = -1
+            if n < 0:
+                return self.send(400, {'error': 'bad length'})
             if n > 65536:
                 return self.send(413, {'error': 'too large'})
             try:
                 body = json.loads(self.rfile.read(n) or b'{}')
             except ValueError:
                 return self.send(400, {'error': 'bad JSON'})
+            if not isinstance(body, dict) or not isinstance(body.get('fields') or {}, dict):
+                return self.send(400, {'error': 'bad request'})
             if self.path == '/api/pull':
                 try:
                     jid = state.start(str(body.get('source')), body.get('fields') or {})
-                except (ValueError, SystemExit) as e:
-                    return self.send(400, {'error': str(e)})
+                except (ValueError, TypeError, SystemExit) as e:
+                    return self.send(400, {'error': str(e) or 'bad request'})
                 return self.send(200, {'job': jid})
             if self.path == '/api/quit':
                 self.send(200, {'ok': True})
@@ -910,6 +1009,8 @@ def main(argv=None):
     args = parser().parse_args(argv)
     if getattr(args, 'days', 1) < 1:
         raise SystemExit('--days must be 1 or more')
+    if getattr(args, 'window', 1) < 1:
+        raise SystemExit('--window must be 1 or more')
     try:
         return args.fn(args)
     except KeyboardInterrupt:

@@ -70,6 +70,102 @@ class LinuxDiscovery(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
+class RemoteSyslog(unittest.TestCase):
+    """syslog is only pulled from a server when neither ufw.log nor kern.log is there (they'd hold the same lines)."""
+    def run_script(self, names):
+        sh = shutil.which('sh')
+        if not sh:
+            self.skipTest('no sh here')
+        root = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, root)
+        os.makedirs(os.path.join(root, 'var', 'log'))
+        for n in names:
+            with open(os.path.join(root, 'var', 'log', n), 'w') as fh:
+                fh.write('x\n')
+        script = pull.remote_find_script(7).replace('/var/log/', 'var/log/')
+        r = subprocess.run([sh, '-c', script], capture_output=True, text=True, cwd=root)
+        return sorted(os.path.basename(l) for l in r.stdout.split() if l != 'ERR')
+
+    def test_kern_log_alone_is_enough(self):
+        self.assertEqual(self.run_script(['kern.log', 'syslog']), ['kern.log'])
+
+    def test_syslog_when_neither_is_there(self):
+        self.assertEqual(self.run_script(['syslog', 'fail2ban.log']), ['fail2ban.log', 'syslog'])
+
+
+class FileNames(unittest.TestCase):
+    def test_same_name_in_two_folders(self):
+        used = set()
+        a = pull.local_name('web1', '/var/log/apache2/modsec_audit.log', used)
+        b = pull.local_name('web1', '/var/log/nginx/modsec_audit.log', used)
+        c = pull.local_name('web1', '/var/log/nginx/modsec_audit.log', used)
+        self.assertEqual((a, b), ('web1-modsec_audit.log', 'web1-nginx-modsec_audit.log'))
+        self.assertEqual(len({a, b, c}), 3)
+
+    def test_names_a_remote_machine_reports_are_made_safe(self):
+        for path in ['/var/log/x:evil', '/var/log/a?b*c', 'C:\\logs\\..\\..\\boot.ini', '/var/log/ ']:
+            name = pull.local_name('fw', path, set())
+            self.assertRegex(name, r'^fw-[A-Za-z0-9._-]+$', path)
+            self.assertNotIn('..', name.replace('...', ''))
+
+
+class Reporting(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, self.dir)
+        self.out = io.StringIO()
+        import contextlib
+        cm = contextlib.redirect_stdout(self.out); cm.__enter__(); self.addCleanup(cm.__exit__, None, None, None)
+
+    def file(self, name, data=b'line\n'):
+        p = os.path.join(self.dir, name)
+        with open(p, 'wb') as fh:
+            fh.write(data)
+        return p
+
+    def test_exit_codes(self):
+        rep = pull.Report(); rep.add(self.file('a.log'))
+        self.assertEqual(rep.show(self.dir), 0)
+        rep.fail('a.log may be incomplete')
+        self.assertEqual(rep.show(self.dir), 2)       # some files, but not everything
+        self.assertEqual(pull.Report().show(self.dir), 1)
+        self.assertIn('incomplete', self.out.getvalue())
+
+    def test_a_transfer_that_fails_is_not_passed_off_as_a_whole_log(self):
+        real = pull.run_ssh
+        self.addCleanup(setattr, pull, 'run_ssh', real)
+
+        def cut_short(args, target, remote, dest, password=None):
+            with open(dest, 'wb') as fh:
+                fh.write(b'half a log')
+            return 255
+        pull.run_ssh = cut_short
+        rep = pull.Report()
+        pull.fetch(rep, None, 'root@192.0.2.1', 'cat /var/log/ufw.log', os.path.join(self.dir, 'fw-ufw.log'))
+        self.assertTrue(rep.failed); self.assertEqual(len(rep.files), 1); self.assertIn('incomplete', rep.notes[0])
+        rep = pull.Report()
+        pull.fetch(rep, None, 'root@192.0.2.1', 'grep ...', os.path.join(self.dir, 'fw-errors.log'), must=False)
+        self.assertFalse(rep.failed)                  # grep finding nothing is not a failure
+
+    def test_cloud_tools_run_by_their_full_path(self):
+        # on Windows aws and az are .cmd files: only the path `which` found will start
+        tools = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, tools)
+        if os.name == 'nt':
+            with open(os.path.join(tools, 'faketool.cmd'), 'w') as fh:
+                fh.write('@echo ran %1\n')
+        else:
+            with open(os.path.join(tools, 'faketool'), 'w') as fh:
+                fh.write('#!/bin/sh\necho ran $1\n')
+            os.chmod(os.path.join(tools, 'faketool'), 0o755)
+        old = os.environ['PATH']
+        os.environ['PATH'] = tools + os.pathsep + old
+        self.addCleanup(os.environ.__setitem__, 'PATH', old)
+        path = pull.need('faketool', '')
+        self.assertTrue(os.path.isabs(path))
+        r = subprocess.run([path, 'ok'], capture_output=True, text=True)
+        self.assertEqual(r.stdout.strip(), 'ran ok')
+        with self.assertRaises(SystemExit):
+            pull.need('no-such-tool-here', 'hint')
+
+
 class FakeCloudflare:
     """Answers GraphQL like Cloudflare: events in [since, until), oldest first, at most `limit`."""
     def __init__(self, events, errors=None):
@@ -102,6 +198,42 @@ class CloudflarePaging(unittest.TestCase):
         self.assertEqual(sorted(e['rayName'] for e in got), sorted(e['rayName'] for e in evs))
         self.assertGreater(fake.calls, 3)
 
+    def test_a_second_with_more_events_than_one_request_holds(self):
+        start = dt.datetime(2026, 11, 1)
+        burst = start + dt.timedelta(seconds=5)
+        evs = (events(4, start, per_second=1)
+               + [{'rayName': f'b{k}', 'ruleId': 'x', 'datetime': burst.strftime('%Y-%m-%dT%H:%M:%SZ')} for k in range(25)]
+               + events(7, start + dt.timedelta(hours=6), per_second=1))
+        for k, e in enumerate(evs[-7:]):
+            e['rayName'] = f'late{k}'
+        got, warned = [], []
+        pull.cf_pull('t0ken', 'zone', start, start + dt.timedelta(days=1), got.append, limit=10, opener=FakeCloudflare(evs), warn=warned.append)
+        names = [e['rayName'] for e in got]
+        self.assertEqual(len(names), len(set(names)))                              # nothing twice
+        self.assertEqual([n for n in names if n.startswith('late')], [f'late{k}' for k in range(7)])  # the rest of the day is still there
+        self.assertEqual(len([n for n in names if n.startswith('b')]), 10)         # the API's limit for one second
+        self.assertEqual(len(warned), 1); self.assertIn('00:00:05', warned[0])     # and it says so
+
+    def test_network_errors_are_retried_then_reported(self):
+        import urllib.error
+        calls, real_sleep = [], pull.time.sleep
+        pull.time.sleep = lambda s: None
+        self.addCleanup(setattr, pull.time, 'sleep', real_sleep)
+        fake = FakeCloudflare(events(3, dt.datetime(2026, 11, 1), per_second=1))
+
+        def flaky(req, timeout=None):
+            calls.append(1)
+            if len(calls) < 3:
+                raise urllib.error.URLError('connection reset')
+            return fake(req, timeout)
+        self.assertEqual(len(pull.cf_post('t0ken', {'zone': 'z', 'since': '2026-11-01T00:00:00Z', 'until': '2026-11-02T00:00:00Z', 'limit': 10}, flaky)), 3)
+
+        def dead(req, timeout=None):
+            raise TimeoutError('timed out')
+        with self.assertRaises(SystemExit) as cm:
+            pull.cf_post('t0ken', {'zone': 'z', 'since': 'a', 'until': 'b', 'limit': 1}, dead, tries=2)
+        self.assertIn('Cloudflare API', str(cm.exception)); self.assertNotIn('t0ken', str(cm.exception))
+
     def test_api_errors_are_reported(self):
         fake = FakeCloudflare([], errors=[{'message': 'zone not found'}])
         with self.assertRaises(SystemExit) as cm:
@@ -113,6 +245,11 @@ class CommandLine(unittest.TestCase):
     def test_days_must_be_positive(self):
         with self.assertRaises(SystemExit):
             pull.main(['local', '--days', '0'])
+
+    def test_window_must_be_positive(self):
+        with self.assertRaises(SystemExit) as cm:
+            pull.main(['cloudflare', '--zone', 'a' * 32, '--window', '0'])
+        self.assertIn('--window', str(cm.exception))
 
     def test_ssh_needs_a_target(self):
         with self.assertRaises(SystemExit):
@@ -135,14 +272,16 @@ class GuiServer(unittest.TestCase):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close); self.addCleanup(srv.shutdown)
 
-    def req(self, method, path, body=None, cookie=True, host=None, headers=None):
+    def req(self, method, path, body=None, cookie=True, host=None, headers=None, act=True, raw=None):
         c = self.http.HTTPConnection('127.0.0.1', self.port, timeout=10)
         h = {'Host': host or f'127.0.0.1:{self.port}'}
         if cookie:
-            h['Cookie'] = 'fwpull=k3y_k3y_k3y'
-        if body is not None:
+            h['Cookie'] = f'{self.state.cname}={self.state.cookie}'
+        if body is not None or raw is not None:
             h['Content-Type'] = 'application/json'
-            body = json.dumps(body)
+            body = raw if raw is not None else json.dumps(body)
+            if act:
+                h['X-Fwpull-Key'] = self.state.act
         h.update(headers or {})
         c.request(method, path, body=body, headers=h)
         r = c.getresponse()
@@ -154,6 +293,10 @@ class GuiServer(unittest.TestCase):
         st, h, _ = self.req('GET', '/?key=k3y_k3y_k3y', cookie=False)
         self.assertEqual(st, 303)
         self.assertIn('HttpOnly', h['Set-Cookie']); self.assertIn('SameSite=Strict', h['Set-Cookie'])
+        self.assertIn(f'fwpull{self.port}=', h['Set-Cookie'])  # named per port, so two helpers don't share one
+        self.assertNotIn('k3y_k3y_k3y', h['Set-Cookie'])       # the cookie is not the key from the address
+        self.assertEqual(h['Location'], f'/#{self.state.act}')
+        self.assertEqual(self.req('GET', '/?key=%C3%A9', cookie=False)[0], 403)  # a non-ASCII key is refused, not a crash
         self.assertEqual(self.req('GET', '/?key=wrong', cookie=False)[0], 403)
         self.assertEqual(self.req('GET', '/', cookie=False)[0], 403)
         st, _, body = self.req('GET', '/')
@@ -166,9 +309,24 @@ class GuiServer(unittest.TestCase):
         st, _, _ = self.req('POST', '/api/pull', {'source': 'local', 'fields': {}}, headers={'Origin': 'https://evil.example'})
         self.assertEqual(st, 403)
         c = self.http.HTTPConnection('127.0.0.1', self.port, timeout=10)
-        c.request('POST', '/api/pull', body='source=local', headers={'Host': f'127.0.0.1:{self.port}', 'Cookie': 'fwpull=k3y_k3y_k3y', 'Content-Type': 'application/x-www-form-urlencoded'})
+        c.request('POST', '/api/pull', body='source=local', headers={'Host': f'127.0.0.1:{self.port}', 'Cookie': f'{self.state.cname}={self.state.cookie}', 'Content-Type': 'application/x-www-form-urlencoded'})
         self.assertEqual(c.getresponse().status, 415)  # a plain cross-site form can't post
         c.close()
+
+    def test_the_cookie_alone_cannot_start_or_stop_anything(self):
+        # browsers send cookies to every port on 127.0.0.1, so another local server could be handed this one
+        for path in ('/api/pull', '/api/quit'):
+            st, _, body = self.req('POST', path, {'source': 'local', 'fields': {}}, act=False)
+            self.assertEqual(st, 403, path)
+        self.assertEqual(self.req('POST', '/api/pull', {'source': 'local', 'fields': {}}, headers={'X-Fwpull-Key': 'k3y_k3y_k3y'}, act=False)[0], 403)
+        self.assertEqual(self.req('GET', f'/?key={self.state.cookie}', cookie=False)[0], 403)  # nor can it be traded for the rest
+        self.assertEqual(self.state.jobs, {})
+
+    def test_malformed_requests_get_an_answer(self):
+        for raw in ('[]', '"x"', '{"source":"ssh","fields":"x"}', '{"source":"ssh","fields":{"target":"root@h","port":[1]}}', '{'):
+            self.assertEqual(self.req('POST', '/api/pull', raw=raw)[0], 400, raw)
+        self.assertEqual(self.req('POST', '/api/pull', raw='{}', headers={'Content-Length': '-1'})[0], 400)
+        self.assertEqual(self.state.jobs, {})
 
     def test_bad_fields_are_rejected_before_anything_runs(self):
         for fields in [{'target': '-oProxyCommand=calc'}, {'target': 'a;b'}, {'target': 'root@h', 'port': '70000'}]:
