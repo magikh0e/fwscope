@@ -2,7 +2,7 @@
 
 What changed in each release of fwscope. The newest is at the top. Version numbers follow [semantic versioning](https://semver.org/).
 
-## Unreleased
+## 1.5.1 (2026-12-11)
 
 ### Security
 Logs are written by whoever is knocking, so a review went through the page looking for ways a crafted request could mislead it. It found no way to run script in the page. These are fixed:
